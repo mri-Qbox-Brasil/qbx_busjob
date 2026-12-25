@@ -6,6 +6,7 @@ local busBlip = nil
 local vehicleZone
 local deliverZone
 local pickupZone
+local isTakingBus = false
 
 local NpcData = {
     Active = false,
@@ -17,10 +18,6 @@ local NpcData = {
     NpcTaken = false,
     NpcDelivered = false,
     CountDown = 180
-}
-
-local BusData = {
-    Active = false,
 }
 
 -- Functions
@@ -53,6 +50,20 @@ local function removeNPCBlip()
         RemoveBlip(NpcData.NpcBlip)
         NpcData.NpcBlip = nil
     end
+end
+
+local function clearRoute()
+    removeNPCBlip()
+    if pickupZone then
+        pickupZone:remove()
+        pickupZone = nil
+    end
+    if deliverZone then
+        deliverZone:remove()
+        deliverZone = nil
+    end
+    if NpcData.Npc then DeletePed(NpcData.Npc) end
+    resetNpcTask()
 end
 
 local function updateBlip()
@@ -91,6 +102,18 @@ local function isPlayerVehicleABus()
     return false
 end
 
+local function isJobBus()
+    return cache.vehicle and Entity(cache.vehicle).state.isJobBus
+end
+
+local function getFreeSeat()
+    if not isPlayerVehicleABus() then return end
+
+    for seat = GetVehicleModelNumberOfSeats(GetEntityModel(cache.vehicle)) - 1, 0, -1 do
+        if IsVehicleSeatFree(cache.vehicle, seat) then return seat end
+    end
+end
+
 local function nextStop()
     route = route <= (max - 1) and route + 1 or 1
 end
@@ -116,7 +139,7 @@ local function getDeliveryLocation()
         coords = vec3(sharedConfig.npcLocations.locations[route].x, sharedConfig.npcLocations.locations[route].y, sharedConfig.npcLocations.locations[route].z),
         radius = 5,
         debug = config.debugPoly,
-        onEnter = function()
+        onEnter = function(self)
             inRange = true
             if not shownTextUI then
                 lib.showTextUI(locale('info.busstop_text'))
@@ -125,7 +148,8 @@ local function getDeliveryLocation()
             CreateThread(function()
                 repeat
                     Wait(0)
-                    if IsControlJustPressed(0, 38) then
+                    if deliverZone ~= self then return end
+                    if IsControlJustPressed(0, 38) and isPlayerVehicleABus() then
                         TaskLeaveVehicle(NpcData.Npc, cache.vehicle, 0)
                         SetEntityAsMissionEntity(NpcData.Npc, false, true)
                         SetEntityAsNoLongerNeeded(NpcData.Npc)
@@ -176,52 +200,46 @@ local function busGarage()
 end
 
 local function updateZone()
-    if vehicleZone then
+    local isBusDriver = table.type(QBX.PlayerData) ~= 'empty' and QBX.PlayerData.job.name == 'bus'
+    if vehicleZone and not isBusDriver then
         vehicleZone:remove()
         vehicleZone = nil
     end
 
-    if table.type(QBX.PlayerData) == 'empty' or QBX.PlayerData.job.name ~= 'bus' then return end
+    if vehicleZone or not isBusDriver then return end
 
     local inRange = false
-    local shownTextUI = false
+    local shownText
+    local function showText(text)
+        if text == shownText then return end
+        shownText = text
+        if text then lib.showTextUI(text) else lib.hideTextUI() end
+    end
+
     vehicleZone = lib.zones.sphere({
         name = "qbx_busjob_bus_main",
         coords = sharedConfig.location.xyz,
         radius = 5,
         debug = config.debugPoly,
-        onEnter = function()
+        onEnter = function(self)
             inRange = true
             CreateThread(function()
                 repeat
                     Wait(0)
-                    if not isPlayerVehicleABus() then
-                        if not shownTextUI then
-                            lib.showTextUI(locale('info.bus_job_vehicles'))
-                            shownTextUI = true
-                        end
-                        if IsControlJustReleased(0, 38) then
-                            busGarage()
-                            lib.hideTextUI()
-                            shownTextUI = false
-                            break
-                        end
+                    if vehicleZone ~= self then return showText() end
+                    if not inRange then return end
+
+                    if isTakingBus or lib.getOpenContextMenu() == 'qbx_busjob_open_garage_context_menu' then
+                        showText()
+                    elseif not isJobBus() and not (NpcData.Active and isPlayerVehicleABus()) then
+                        showText(locale('info.bus_job_vehicles'))
+                        if IsControlJustReleased(0, 38) then busGarage() end
                     else
-                        if not shownTextUI then
-                            lib.showTextUI(locale('info.bus_stop_work'))
-                            shownTextUI = true
-                        end
+                        showText(locale('info.bus_stop_work'))
                         if IsControlJustReleased(0, 38) then
                             if not NpcData.Active or NpcData.Active and not NpcData.NpcTaken then
-                                if cache.vehicle then
-                                    BusData.Active = false
-                                    DeleteVehicle(cache.vehicle)
-                                    removeNPCBlip()
-                                    lib.hideTextUI()
-                                    shownTextUI = false
-                                    resetNpcTask()
-                                    break
-                                end
+                                if isJobBus() then DeleteVehicle(cache.vehicle) end
+                                clearRoute()
                             else
                                 lib.notify({
                                     title = locale('info.bus_job'),
@@ -235,10 +253,8 @@ local function updateZone()
             end)
         end,
         onExit = function()
-            shownTextUI = false
+            showText()
             inRange = false
-            Wait(1000)
-            lib.hideTextUI()
         end
     })
 end
@@ -246,7 +262,10 @@ end
 -- onExit()
 
 RegisterNetEvent("qbx_busjob:client:TakeVehicle", function(data)
-    if BusData.Active then
+    isTakingBus = true
+    local netId, routeIndex = lib.callback.await('qbx_busjob:server:spawnBus', false, data.model)
+    isTakingBus = false
+    if netId == false then
         lib.notify({
             title = locale('info.bus_job'),
             description = locale('error.one_bus_active'),
@@ -255,7 +274,6 @@ RegisterNetEvent("qbx_busjob:client:TakeVehicle", function(data)
         return
     end
 
-    local netId = lib.callback.await('qbx_busjob:server:spawnBus', false, data.model)
     Wait(300)
     if not netId or netId == 0 or not NetworkDoesEntityExistWithNetworkId(netId) then
         lib.notify({
@@ -278,8 +296,8 @@ RegisterNetEvent("qbx_busjob:client:TakeVehicle", function(data)
 
     SetVehicleFuelLevel(veh, 100.0)
     SetVehicleEngineOn(veh, true, true, false)
-    BusData.Active = true
-    route = 1
+    clearRoute()
+    route = routeIndex
     lib.hideContext()
     TriggerEvent('qbx_busjob:client:DoBusNpc')
 end)
@@ -299,7 +317,8 @@ RegisterNetEvent('QBCore:Client:OnPlayerLoaded', function()
 end)
 
 RegisterNetEvent('QBCore:Client:OnPlayerUnload', function()
-
+    clearRoute()
+    lib.hideTextUI()
     updateBlip()
     updateZone()
 end)
@@ -325,6 +344,7 @@ RegisterNetEvent('qbx_busjob:client:DoBusNpc', function()
         local PedSkin = math.random(1, #config.npcSkins[Gender])
         local model = joaat(config.npcSkins[Gender][PedSkin])
         lib.requestModel(model, 10000)
+        if table.type(QBX.PlayerData) == 'empty' then return end
         NpcData.Npc = CreatePed(3, model, sharedConfig.npcLocations.locations[route].x, sharedConfig.npcLocations.locations[route].y, sharedConfig.npcLocations.locations[route].z - 0.98, sharedConfig.npcLocations.locations[route].w, false, true)
         SetModelAsNoLongerNeeded(model)
         PlaceObjectOnGroundProperly(NpcData.Npc)
@@ -343,7 +363,7 @@ RegisterNetEvent('qbx_busjob:client:DoBusNpc', function()
             coords = vec3(sharedConfig.npcLocations.locations[route].x, sharedConfig.npcLocations.locations[route].y, sharedConfig.npcLocations.locations[route].z),
             radius = 5,
             debug = config.debugPoly,
-            onEnter = function()
+            onEnter = function(self)
                 inRange = true
                 if not shownTextUI then
                     lib.showTextUI(locale('info.busstop_text'))
@@ -352,22 +372,14 @@ RegisterNetEvent('qbx_busjob:client:DoBusNpc', function()
                 CreateThread(function()
                     repeat
                         Wait(0)
-                        if IsControlJustPressed(0, 38) then
-                            local maxSeats, freeSeat = GetVehicleModelNumberOfSeats(GetEntityModel(cache.vehicle))
-
-                            for i = maxSeats - 1, 0, -1 do
-                                if IsVehicleSeatFree(cache.vehicle, i) then
-                                    freeSeat = i
-                                    break
-                                end
-                            end
-
-                            if not freeSeat then return end
-
+                        if pickupZone ~= self then return end
+                        local freeSeat = IsControlJustPressed(0, 38) and getFreeSeat()
+                        if freeSeat then
                             ClearPedTasksImmediately(NpcData.Npc)
                             FreezeEntityPosition(NpcData.Npc, false)
                             TaskEnterVehicle(NpcData.Npc, cache.vehicle, -1, freeSeat, 1.0, 0)
                             Wait(3000)
+                            if pickupZone ~= self then return end
                             lib.notify({
                                 title = locale('info.bus_job'),
                                 description = locale('info.goto_busstop'),
